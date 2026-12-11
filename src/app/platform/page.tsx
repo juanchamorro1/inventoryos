@@ -4,6 +4,8 @@ import { ConfirmAction } from "@/components/confirm-action";
 import { CURRENCIES } from "@/components/currency-select";
 import { ChangeOwnerButton, CreateCompanyForm, ReissueOwnerButton } from "@/components/platform-companies";
 import { PlanSelect } from "@/components/platform-plan-select";
+import { BillingBadge } from "@/components/platform-billing-badge";
+import { RecordPaymentButton } from "@/components/platform-payments";
 import { ResetLinkForm } from "@/components/reset-link-form";
 import { Alert, Badge, buttonClass, Card, Input, Label, Stat, Table, Td, Th } from "@/components/ui";
 import { formatDateTime, formatMoney } from "@/lib/format";
@@ -16,13 +18,15 @@ import {
   isSessionFresh,
   listAccountEvents,
   listAllCompanies,
+  listBilling,
   PLATFORM_SESSION_MAX_AGE_HOURS,
   requirePlatformAdmin,
   type PlatformUser,
 } from "@/server/modules/platform/service";
 import { summarizeCompanies } from "@/server/modules/platform/overview";
+import { billingStatus, collectedThisMonth, localDate, paymentPeriods, suggestPeriod } from "@/server/modules/platform/billing";
 import { AppError } from "@/server/platform/errors";
-import { PLANS } from "@/server/platform/plans";
+import { PLANS, type PlanId } from "@/server/platform/plans";
 
 export const dynamic = "force-dynamic";
 
@@ -62,9 +66,17 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
   }
   const manageable = user && !user.isPlatformAdmin && user.id !== pctx.userId;
   const allCompanies = fresh ? await listAllCompanies(pctx) : [];
-  const companies = allCompanies.filter((c) => !c.archivedAt);
+  const billingData = fresh ? await listBilling(pctx) : new Map<string, never>();
+  const companies = allCompanies
+    .filter((c) => !c.archivedAt)
+    .map((c) => {
+      const b = billingData.get(c.organizationId);
+      return { ...c, billing: billingStatus({ plan: c.plan, planSince: b?.planSince ?? c.createdAt, payments: b?.payments ?? [] }), lastPaidOn: b?.lastPaidOn ?? null };
+    });
   const archived = allCompanies.filter((c) => c.archivedAt);
   const overview = summarizeCompanies(companies);
+  const collected = collectedThisMonth([...billingData.values()].flatMap((b) => b.payments));
+  const today = localDate(new Date());
 
   return (
     <div className="space-y-6">
@@ -80,12 +92,18 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
             <Stat label="Empresas" value={overview.companies} hint={`${overview.new30d} nuevas en 30 días${overview.demos ? ` · ${overview.demos} de demostración aparte` : ""}`} />
             <Stat label="De pago" value={overview.paying} tone="success" hint={`${overview.free} en plan Gratis`} />
             <Stat
-              label="Ingreso mensual estimado"
-              value={formatMoney(overview.monthlyIncome, "COP")}
-              hint={`Según el plan asignado, no cobros reales${overview.withoutPrice ? ` · ${overview.withoutPrice} sin precio definido` : ""}`}
+              label="Cobrado este mes"
+              value={formatMoney(collected, "COP")}
+              tone="success"
+              hint={`Esperado al mes: ${formatMoney(overview.monthlyIncome, "COP")}${overview.withoutPrice ? ` · ${overview.withoutPrice} sin precio definido` : ""}`}
+            />
+            <Stat
+              label="Pagos atrasados"
+              value={overview.overdue}
+              tone={overview.overdue ? "danger" : undefined}
+              hint={overview.overdue ? `Te deben ${formatMoney(overview.owed, "COP")}` : "Nadie te debe"}
             />
             <Stat label="Activas en 30 días" value={overview.active30d} hint={`de ${overview.companies}, con algún ingreso`} />
-            <Stat label="Usuarios" value={overview.users} />
             <Stat label="Productos" value={overview.products} />
             <Stat label="Ventas en 30 días" value={overview.sales30d} hint="Sin anuladas" />
             <Stat label="Requieren atención" value={overview.attention.length} tone={overview.attention.length ? "warning" : undefined} hint={overview.attention.length ? "Ver la lista abajo" : "Todo en orden"} />
@@ -116,6 +134,7 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
                 <Th>Dueño</Th>
                 <Th>Estado</Th>
                 <Th>Plan</Th>
+                <Th>Pago</Th>
                 <Th>Último ingreso</Th>
                 <Th align="right">Productos</Th>
                 <Th align="right">Ventas 30 días</Th>
@@ -140,6 +159,25 @@ export default async function PlatformPage({ searchParams }: { searchParams: Pro
                   <Td>{c.members > 0 ? <Badge tone="success">Activa · {c.members} usuarios</Badge> : c.ownerPending ? <Badge tone="warning">Esperando al dueño</Badge> : <Badge tone="danger">Enlace vencido</Badge>}</Td>
                   <Td>
                     <PlanSelect organizationId={c.organizationId} companyName={c.name} plan={c.plan} options={PLAN_OPTIONS} />
+                  </Td>
+                  <Td>
+                    <div className="flex flex-col items-start gap-1">
+                      <BillingBadge status={c.billing} />
+                      {c.lastPaidOn && <span className="text-xs text-muted">Último pago {c.lastPaidOn.slice(8, 10)}/{c.lastPaidOn.slice(5, 7)}/{c.lastPaidOn.slice(0, 4)}</span>}
+                      {c.plan !== "free" && (
+                        <RecordPaymentButton
+                          organizationId={c.organizationId}
+                          companyName={c.name}
+                          defaultAmount={PLANS[c.plan as PlanId]?.monthlyPrice ?? ""}
+                          defaultPeriod={suggestPeriod(c.billing)}
+                          periods={paymentPeriods(new Date(), suggestPeriod(c.billing))}
+                          today={today}
+                        />
+                      )}
+                      <Link href={`/platform/companies/${c.organizationId}/pagos`} className="text-xs text-primary hover:underline">
+                        Ver pagos
+                      </Link>
+                    </div>
                   </Td>
                   <Td className="text-muted">{c.lastLoginAt ? formatDateTime(c.lastLoginAt, TZ) : "Nunca"}</Td>
                   <Td align="right" className="num">{c.products}</Td>

@@ -3,11 +3,13 @@ import {
   bigint,
   boolean,
   check,
+  date,
   customType,
   integer,
   foreignKey,
   index,
   jsonb,
+  numeric,
   pgTable,
   primaryKey,
   text,
@@ -287,4 +289,41 @@ export const rateLimits = pgTable(
     count: integer("count").notNull(),
   },
   (t) => [primaryKey({ columns: [t.key, t.windowStart] }), index("rate_limits_window_idx").on(t.windowStart)],
+);
+
+export const PAYMENT_METHODS = ["transfer", "cash", "card", "other"] as const;
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+// Cobros de la suscripción de cada empresa, que registra a mano un administrador de plataforma (no hay pasarela).
+// Solo inserción: un error se corrige anulando el pago (voided_*), nunca borrándolo ni cambiando el monto.
+// La empresa no ve esta tabla: su política solo deja pasar a administradores de plataforma (migración 0012).
+export const platformPayments = pgTable(
+  "platform_payments",
+  {
+    id: id(),
+    organizationId: orgId().references(() => organizations.id),
+    amount: numeric("amount", { precision: 20, scale: 4 }).notNull(),
+    /** Mes que cubre el pago: siempre el día 1 de ese mes. */
+    period: date("period", { mode: "string" }).notNull(),
+    paidOn: date("paid_on", { mode: "string" }).notNull(),
+    method: text("method").$type<PaymentMethod>().notNull(),
+    reference: text("reference"),
+    note: text("note"),
+    recordedBy: uuid("recorded_by")
+      .notNull()
+      .references(() => users.id),
+    idempotencyKey: text("idempotency_key"),
+    createdAt: createdAt(),
+    voidedAt: timestamp("voided_at", { withTimezone: true }),
+    voidedBy: uuid("voided_by").references(() => users.id),
+    voidReason: text("void_reason"),
+  },
+  (t) => [
+    index("platform_payments_org_period_idx").on(t.organizationId, t.period),
+    uniqueIndex("platform_payments_idem_uq").on(t.organizationId, t.idempotencyKey),
+    check("platform_payments_amount_ck", sql`${t.amount} > 0`),
+    check("platform_payments_period_ck", sql`extract(day from ${t.period}) = 1`),
+    check("platform_payments_method_ck", sql`${t.method} in ('transfer','cash','card','other')`),
+    check("platform_payments_void_ck", sql`(${t.voidedAt} is null) = (${t.voidedBy} is null) and (${t.voidedAt} is null) = (${t.voidReason} is null)`),
+  ],
 );

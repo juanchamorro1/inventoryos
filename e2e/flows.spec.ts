@@ -514,9 +514,39 @@ test("plataforma: el administrador entra a su panel con el resumen y puede cambi
   const before = Number(await paying.locator("p").nth(1).textContent());
   await page.getByLabel(`Plan de Cosmética ${run}`).selectOption("pro");
   await expect(paying.locator("p").nth(1)).toHaveText(String(before + 1));
-  await expect(page.getByText("Ingreso mensual estimado", { exact: true }).locator("..")).toContainText("35.000");
+  await expect(page.getByText("Cobrado este mes", { exact: true }).locator("..")).toContainText(/Esperado al mes: .*35\.000/);
   await page.getByRole("link", { name: "Ir a mi empresa" }).click();
   await expect(page).toHaveURL(/\/dashboard/);
+});
+
+test("plataforma: registrar el pago de una empresa, verla al día y anular el pago", async ({ page }) => {
+  const company = `Cosmética ${run}`;
+  await login(page, ownerEmail);
+  const row = page.getByRole("row", { name: new RegExp(company) });
+  await expect(row.getByText(/Vence el/)).toBeVisible();
+  await row.getByRole("button", { name: "Registrar pago" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Valor")).toHaveValue("35000");
+  // Un error no borra lo escrito.
+  await dialog.getByLabel("Valor").fill("abc");
+  await dialog.getByLabel(/Referencia/).fill("TRX-E2E");
+  await dialog.getByRole("button", { name: "Guardar pago" }).click();
+  await expect(dialog.getByText(/debe ser un número/)).toBeVisible();
+  await expect(dialog.getByLabel(/Referencia/)).toHaveValue("TRX-E2E");
+  await dialog.getByLabel("Valor").fill("35.000");
+  await dialog.getByRole("button", { name: "Guardar pago" }).click();
+  await expect(row.getByText("Al día")).toBeVisible();
+
+  await row.getByRole("link", { name: "Ver pagos" }).click();
+  await expect(page.getByRole("heading", { name: `Pagos de ${company}` })).toBeVisible();
+  const payment = page.getByRole("row", { name: /TRX-E2E/ });
+  await expect(payment).toContainText("35.000");
+  await payment.getByRole("button", { name: "Anular" }).click();
+  const confirm = page.getByRole("dialog");
+  await confirm.getByLabel("Motivo").fill("Prueba E2E");
+  await confirm.getByRole("button", { name: "Anular pago" }).click();
+  await expect(payment.getByText(/Anulado por .*Prueba E2E/)).toBeVisible();
+  await expect(page.getByText(/Vence el/)).toBeVisible();
 });
 
 test("plataforma: eliminar una empresa con usuarios exige su nombre y se puede restaurar", async ({ page, browser }) => {

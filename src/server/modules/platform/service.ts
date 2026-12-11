@@ -1,15 +1,18 @@
 import "server-only";
-import { and, count, desc, eq, gt, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { Tx } from "../../db/client";
-import { apiKeys, invitations, memberships, organizations, platformAdmins, platformAuditLogs, products, productVariants, sales, sessions, users } from "../../db/schema";
+import { apiKeys, invitations, memberships, organizations, PAYMENT_METHODS, platformAdmins, platformAuditLogs, platformPayments, products, productVariants, sales, sessions, users } from "../../db/schema";
 import { setTxSetting, withGlobalTx } from "../../db/tx";
 import { audit } from "../../platform/audit";
 import { BUSINESS_TYPES, type BusinessType } from "../../platform/business-types";
 import type { TenantContext } from "../../platform/context";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../../platform/errors";
 import { assertWithinPlan, PLANS, type PlanId } from "../../platform/plans";
-import { parseOrThrow } from "../../platform/validation";
+import { optionalText, parseOrThrow, zDecimal, zIdempotencyKey } from "../../platform/validation";
+import { moneyStr } from "../../platform/decimal";
+import { addMonths, billingStatus, isPeriod, localDate, MAX_MONTHS, monthOf, type BillingPayment } from "./billing";
 import { createOrganization, emailSchema, type SessionInfo } from "../auth/service";
 import { insertInvitationTx } from "../invitations/service";
 import { applyBusinessProfileTx } from "../organizations/service";
@@ -582,4 +585,172 @@ export async function listCompanyAccess(pctx: PlatformContext, organizationId: s
       .orderBy(desc(platformAuditLogs.id))
       .limit(Math.min(limit, 50)),
   );
+}
+
+// ---------- Cobros de la suscripción ----------
+
+const paymentSchema = z.object({
+  period: z.string().refine(isPeriod, "Elige el mes que cubre el pago."),
+  paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Escribe la fecha del pago."),
+  amount: zDecimal({ scale: 2, positive: true, max: "999999999999", label: "El valor" }),
+  method: z.enum(PAYMENT_METHODS, { message: "Elige cómo pagó." }),
+  reference: optionalText(120),
+  note: optionalText(300),
+  idempotencyKey: zIdempotencyKey,
+});
+
+const uuidOrNotFound = (raw: unknown, message: string) => {
+  const id = z.string().uuid().safeParse(raw);
+  if (!id.success) throw new NotFoundError(message);
+  return id.data;
+};
+
+/** Registra un pago de la empresa. Con la misma idempotencyKey devuelve el pago ya registrado sin duplicarlo. */
+export async function recordPayment(pctx: PlatformContext, organizationId: unknown, raw: unknown): Promise<{ paymentId: string; duplicate: boolean }> {
+  const orgId = uuidOrNotFound(organizationId, "Empresa no encontrada.");
+  const input = parseOrThrow(paymentSchema, raw);
+  const today = localDate(new Date());
+  if (input.paidOn > today) throw new ValidationError("La fecha del pago no puede ser futura.", { paidOn: ["La fecha del pago no puede ser futura."] });
+  if (input.paidOn < "2020-01-01") throw new ValidationError("Revisa la fecha del pago.", { paidOn: ["Revisa la fecha del pago."] });
+  if (input.period > addMonths(monthOf(today), 12) || input.period < "2020-01-01") throw new ValidationError("Revisa el mes que cubre.", { period: ["Revisa el mes que cubre."] });
+  return asAdmin(pctx, async (tx) => {
+    await setTxSetting(tx, "app.platform_user_id", pctx.userId);
+    const [org] = await tx.select({ name: organizations.name }).from(organizations).where(eq(organizations.id, orgId));
+    if (!org) throw new NotFoundError("Empresa no encontrada.");
+    const [row] = await tx
+      .insert(platformPayments)
+      .values({
+        organizationId: orgId,
+        amount: moneyStr(input.amount),
+        period: input.period,
+        paidOn: input.paidOn,
+        method: input.method,
+        reference: input.reference,
+        note: input.note,
+        recordedBy: pctx.userId,
+        idempotencyKey: input.idempotencyKey ?? null,
+      })
+      .onConflictDoNothing()
+      .returning({ id: platformPayments.id });
+    if (!row) {
+      const [existing] = await tx
+        .select({ id: platformPayments.id })
+        .from(platformPayments)
+        .where(and(eq(platformPayments.organizationId, orgId), eq(platformPayments.idempotencyKey, input.idempotencyKey!)));
+      return { paymentId: existing!.id, duplicate: true };
+    }
+    await platformAudit(tx, {
+      actorUserId: pctx.userId,
+      action: "platform.payment_recorded",
+      targetUserId: null,
+      data: { organizationId: orgId, name: org.name, paymentId: row.id, amount: moneyStr(input.amount), period: input.period, paidOn: input.paidOn, method: input.method },
+      ip: pctx.ip,
+    });
+    return { paymentId: row.id, duplicate: false };
+  });
+}
+
+/** Anula un pago mal registrado. No se borra: queda en el historial tachado, con el motivo y quién lo anuló. */
+export async function voidPayment(pctx: PlatformContext, paymentId: unknown, rawReason: unknown) {
+  const id = uuidOrNotFound(paymentId, "Pago no encontrado.");
+  const parsed = reasonSchema.safeParse(rawReason);
+  if (!parsed.success) throw new ValidationError(parsed.error.issues[0]!.message, { reason: [parsed.error.issues[0]!.message] });
+  await asAdmin(pctx, async (tx) => {
+    await setTxSetting(tx, "app.platform_user_id", pctx.userId);
+    const [p] = await tx
+      .select({ organizationId: platformPayments.organizationId, amount: platformPayments.amount, period: platformPayments.period, voidedAt: platformPayments.voidedAt })
+      .from(platformPayments)
+      .where(eq(platformPayments.id, id))
+      .for("update");
+    if (!p) throw new NotFoundError("Pago no encontrado.");
+    if (p.voidedAt) throw new ConflictError("Este pago ya está anulado.");
+    await tx.update(platformPayments).set({ voidedAt: sql`now()`, voidedBy: pctx.userId, voidReason: parsed.data }).where(eq(platformPayments.id, id));
+    await platformAudit(tx, {
+      actorUserId: pctx.userId,
+      action: "platform.payment_voided",
+      targetUserId: null,
+      data: { organizationId: p.organizationId, paymentId: id, amount: p.amount, period: p.period, reason: parsed.data },
+      ip: pctx.ip,
+    });
+  });
+}
+
+/** Desde cuándo tiene cada empresa su plan actual (último cambio de plan registrado; si no hay, su creación). */
+async function planSinceByOrg(tx: Tx) {
+  const { rows } = await tx.execute<{ org: string; to: string; at: string | Date }>(sql`
+    select distinct on (data ->> 'organizationId') data ->> 'organizationId' as org, data ->> 'to' as to, created_at as at
+    from platform_audit_logs where action = 'platform.plan_changed'
+    order by data ->> 'organizationId', id desc`);
+  return new Map(rows.map((r) => [r.org, { to: r.to, at: new Date(r.at) }]));
+}
+
+export type CompanyBilling = { planSince: Date; payments: BillingPayment[]; lastPaidOn: string | null };
+
+/** Datos de cobro de todas las empresas para el panel (pagos vigentes de los últimos meses). */
+export async function listBilling(pctx: PlatformContext): Promise<Map<string, CompanyBilling>> {
+  return asAdmin(pctx, async (tx) => {
+    await setTxSetting(tx, "app.platform_user_id", pctx.userId);
+    const since = addMonths(monthOf(localDate(new Date())), -(MAX_MONTHS + 1));
+    const orgs = await tx.select({ id: organizations.id, plan: organizations.plan, createdAt: organizations.createdAt }).from(organizations);
+    const changes = await planSinceByOrg(tx);
+    const payments = await tx
+      .select({ organizationId: platformPayments.organizationId, period: platformPayments.period, amount: platformPayments.amount, paidOn: platformPayments.paidOn })
+      .from(platformPayments)
+      .where(and(isNull(platformPayments.voidedAt), sql`(${platformPayments.period} >= ${since} or ${platformPayments.paidOn} >= ${since})`));
+    const last = await tx
+      .select({ organizationId: platformPayments.organizationId, at: sql<string>`max(${platformPayments.paidOn})::text` })
+      .from(platformPayments)
+      .where(isNull(platformPayments.voidedAt))
+      .groupBy(platformPayments.organizationId);
+    const lastBy = new Map(last.map((l) => [l.organizationId, l.at]));
+    const out = new Map<string, CompanyBilling>();
+    for (const o of orgs) {
+      const change = changes.get(o.id);
+      out.set(o.id, {
+        planSince: change && change.to === o.plan ? change.at : o.createdAt,
+        payments: payments.filter((p) => p.organizationId === o.id).map(({ period, amount, paidOn }) => ({ period, amount, paidOn })),
+        lastPaidOn: lastBy.get(o.id) ?? null,
+      });
+    }
+    return out;
+  });
+}
+
+/** Historial de pagos de una empresa (también los anulados) y su estado de cobro. */
+export async function listCompanyPayments(pctx: PlatformContext, organizationId: unknown) {
+  const orgId = uuidOrNotFound(organizationId, "Empresa no encontrada.");
+  return asAdmin(pctx, async (tx) => {
+    await setTxSetting(tx, "app.platform_user_id", pctx.userId);
+    const [company] = await tx
+      .select({ id: organizations.id, name: organizations.name, plan: organizations.plan, currency: organizations.currency, createdAt: organizations.createdAt, archivedAt: organizations.archivedAt, isDemo: organizations.isDemo })
+      .from(organizations)
+      .where(eq(organizations.id, orgId));
+    if (!company) throw new NotFoundError("Empresa no encontrada.");
+    const voider = alias(users, "voider");
+    const payments = await tx
+      .select({
+        id: platformPayments.id,
+        amount: platformPayments.amount,
+        period: platformPayments.period,
+        paidOn: platformPayments.paidOn,
+        method: platformPayments.method,
+        reference: platformPayments.reference,
+        note: platformPayments.note,
+        createdAt: platformPayments.createdAt,
+        recordedByName: users.name,
+        voidedAt: platformPayments.voidedAt,
+        voidReason: platformPayments.voidReason,
+        voidedByName: voider.name,
+      })
+      .from(platformPayments)
+      .innerJoin(users, eq(users.id, platformPayments.recordedBy))
+      .leftJoin(voider, eq(voider.id, platformPayments.voidedBy))
+      .where(eq(platformPayments.organizationId, orgId))
+      .orderBy(desc(platformPayments.period), desc(platformPayments.createdAt))
+      .limit(200);
+    const change = (await planSinceByOrg(tx)).get(orgId);
+    const planSince = change && change.to === company.plan ? change.at : company.createdAt;
+    const valid = payments.filter((p) => !p.voidedAt).map(({ period, amount, paidOn }) => ({ period, amount, paidOn }));
+    return { company, payments, planSince, billing: billingStatus({ plan: company.plan, planSince, payments: valid }) };
+  });
 }
