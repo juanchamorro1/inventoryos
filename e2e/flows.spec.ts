@@ -233,6 +233,28 @@ test("precios en USD: TRM manual, precio automático, cambio de tasa con aprobac
   await expect(page.getByText("$ 35.000")).toBeVisible();
 });
 
+test("fotos en lote: cada foto va al producto de su referencia y se saltan los que ya tienen", async ({ page }) => {
+  await login(page, ownerEmail);
+  await page.goto("/products");
+  await page.getByRole("link", { name: "Subir fotos en lote" }).click();
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005fe02fe0dd8e9a20000000049454e44ae426082",
+    "hex",
+  );
+  const photo = (name: string) => ({ name, mimeType: "image/png", buffer: png });
+  await page.getByTestId("bulk-files").setInputFiles([photo(`lote-a-${run}.png`), photo(`LOTE-A-${run}_2.png`), photo(`${SKU}.png`), photo("NO-EXISTE.png")]);
+  await expect(page.getByText("3 con producto")).toBeVisible();
+  await expect(page.getByText("1 sin producto")).toBeVisible();
+  // El celular de la primera prueba ya tiene foto: se omite.
+  await expect(page.getByRole("row", { name: new RegExp(`${SKU}\\.png`) })).toContainText("Se omitirá");
+  await page.getByRole("button", { name: "Subir 2 fotos" }).click();
+  await expect(page.getByText(/Listo: 2 subidas/)).toBeVisible();
+
+  await page.goto(`/products?q=LOTE-A-${run}`);
+  await page.getByRole("link", { name: new RegExp(`Lote E2E ${run}`) }).first().click();
+  await expect(page.getByRole("list", { name: "Fotos del producto" }).getByRole("listitem")).toHaveCount(2);
+});
+
 test("sistemas de precios: apagar el mayorista y los automáticos desde Configuración", async ({ page }) => {
   await login(page, ownerEmail);
   await page.goto("/settings");

@@ -5,7 +5,8 @@ import { redirect } from "next/navigation";
 import type { ActionState } from "@/lib/action-state";
 import { formToObject, jsonField, withContext } from "@/server/actions/run";
 import { importProductRows, type ImportResult } from "@/server/modules/catalog/csv";
-import { addProductImage, deleteProductImage, moveProductImage, setPrimaryImage, updateImageAlt } from "@/server/modules/catalog/images";
+import { addProductImage, addProductImageInBatch, deleteProductImage, moveProductImage, setPrimaryImage, updateImageAlt } from "@/server/modules/catalog/images";
+import { matchImageFiles, type FileMatch } from "@/server/modules/catalog/bulk-images";
 import {
   createBrand,
   createCategory,
@@ -161,3 +162,29 @@ export const createTaxRateAction = simple(
 );
 export const setDefaultTaxRateAction = simple((ctx, f) => setDefaultTaxRate(ctx, String(f.get("id"))), "Impuesto predeterminado actualizado.");
 export const deleteTaxRateAction = simple((ctx, f) => deleteTaxRate(ctx, String(f.get("id"))), "Impuesto eliminado.");
+
+// ---------- Fotos en lote ----------
+
+export async function matchImageFilesAction(names: string[]): Promise<{ ok: true; matches: FileMatch[]; at: string } | { ok: false; error: string }> {
+  const r = await withContext((ctx) => matchImageFiles(ctx, names));
+  if (!r.ok) return { ok: false, error: r.state.error ?? "No se pudieron revisar las fotos." };
+  // «at» marca el inicio del lote: con «solo productos sin foto» se omiten los que ya tenían fotos antes de este momento.
+  return { ok: true, matches: r.value.matches, at: r.value.at.toISOString() };
+}
+
+export async function uploadBatchImageAction(form: FormData): Promise<{ ok: true; status: "added" | "skipped" } | { ok: false; error: string }> {
+  const r = await withContext(async (ctx) => {
+    const file = form.get("image");
+    if (!(file instanceof File) || file.size === 0) throw new ValidationError("Falta la foto.");
+    const at = String(form.get("skipIfImagesBefore") ?? "");
+    const before = at ? new Date(at) : undefined;
+    if (before && Number.isNaN(before.getTime())) throw new ValidationError("Fecha del lote inválida.");
+    return addProductImageInBatch(ctx, String(form.get("productId") ?? ""), file, { skipIfImagesBefore: before });
+  });
+  if (!r.ok) return { ok: false, error: r.state.error ?? "No se pudo subir la foto." };
+  return { ok: true, status: r.value ? "added" : "skipped" };
+}
+
+export async function finishImageBatchAction() {
+  revalidatePath("/products", "layout");
+}

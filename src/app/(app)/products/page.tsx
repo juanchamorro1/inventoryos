@@ -55,9 +55,14 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
         actions={
           <>
             {canWrite && (
-              <LinkButton href="/products/import" variant="secondary">
-                Importar desde Excel
-              </LinkButton>
+              <>
+                <LinkButton href="/products/import" variant="secondary">
+                  Importar desde Excel
+                </LinkButton>
+                <LinkButton href="/products/photos" variant="secondary">
+                  Subir fotos en lote
+                </LinkButton>
+              </>
             )}
             {/* Descarga desde un route handler: no es una página. */}
             {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
