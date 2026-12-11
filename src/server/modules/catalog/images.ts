@@ -49,6 +49,24 @@ export async function readImageFile(file: File): Promise<{ data: Buffer; content
 }
 
 export async function addProductImage(ctx: TenantContext, productId: string, file: File, altText?: string): Promise<string> {
+  return (await insertProductImage(ctx, productId, file, altText))!;
+}
+
+/**
+ * Igual que addProductImage, pero para la subida en lote: con skipIfImagesBefore no agrega nada (devuelve null) si el
+ * producto ya tenía fotos creadas antes de ese momento. Así «solo productos sin foto» respeta las fotos previas pero
+ * deja pasar varias fotos del mismo producto dentro del mismo lote.
+ */
+export async function addProductImageInBatch(ctx: TenantContext, productId: string, file: File, opts: { skipIfImagesBefore?: Date } = {}): Promise<string | null> {
+  return insertProductImage(ctx, productId, file, undefined, opts.skipIfImagesBefore);
+}
+
+async function hadImagesBefore(tx: Tx, productId: string, before: Date) {
+  const [n] = await tx.select({ n: count() }).from(productImages).where(and(eq(productImages.productId, productId), sql`${productImages.createdAt} < ${before.toISOString()}`));
+  return (n?.n ?? 0) > 0;
+}
+
+async function insertProductImage(ctx: TenantContext, productId: string, file: File, altText?: string, skipIfImagesBefore?: Date): Promise<string | null> {
   requirePermission(ctx, "catalog.write");
   if (!idSchema.safeParse(productId).success) throw new NotFoundError("Producto no encontrado.");
   const alt = altSchema.parse(altText ?? "");
@@ -57,15 +75,18 @@ export async function addProductImage(ctx: TenantContext, productId: string, fil
   const name = await withTenantTx(ctx, async (tx) => {
     const [p] = await tx.select({ name: products.name }).from(products).where(eq(products.id, productId));
     if (!p) throw new NotFoundError("Producto no encontrado.");
+    if (skipIfImagesBefore && (await hadImagesBefore(tx, productId, skipIfImagesBefore))) return null;
     const [n] = await tx.select({ n: count() }).from(productImages).where(eq(productImages.productId, productId));
     if ((n?.n ?? 0) >= MAX_IMAGES_PER_PRODUCT) throw new ConflictError(`Cada producto admite máximo ${MAX_IMAGES_PER_PRODUCT} fotos.`);
     return p.name;
   });
+  if (name === null) return null;
   const store = objectStore();
   const key = await store.put(ctx, { prefix: `products/${productId}`, data, contentType, extension: EXTENSIONS[contentType]! });
   try {
-    return await withTenantTx(ctx, async (tx) => {
+    const id = await withTenantTx(ctx, async (tx) => {
       await tx.select({ id: products.id }).from(products).where(eq(products.id, productId)).for("update");
+      if (skipIfImagesBefore && (await hadImagesBefore(tx, productId, skipIfImagesBefore))) return null;
       const [n] = await tx.select({ n: count(), pos: max(productImages.position) }).from(productImages).where(eq(productImages.productId, productId));
       if ((n?.n ?? 0) >= MAX_IMAGES_PER_PRODUCT) throw new ConflictError(`Cada producto admite máximo ${MAX_IMAGES_PER_PRODUCT} fotos.`);
       const [row] = await tx
@@ -86,6 +107,9 @@ export async function addProductImage(ctx: TenantContext, productId: string, fil
       await audit(tx, ctx, "product.image_added", { type: "product", id: productId }, { imageId: row!.id, size: data.length, contentType });
       return row!.id;
     });
+    // Otra subida del lote se adelantó y el producto ya tenía fotos: el objeto no se usa.
+    if (id === null) await store.delete(ctx, key).catch((e) => console.error("[images] no se pudo borrar un objeto sin usar", e));
+    return id;
   } catch (err) {
     // Si no quedó registrada, el objeto subido no debe quedar huérfano.
     await store.delete(ctx, key).catch((e) => console.error("[images] no se pudo borrar un objeto huérfano", e));
