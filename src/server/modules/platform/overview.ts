@@ -1,5 +1,6 @@
 import { dec } from "../../platform/decimal";
 import { PLANS, type PlanId } from "../../platform/plans";
+import { periodLabel, type BillingStatus } from "./billing";
 
 // Resumen del panel de plataforma: cálculo puro sobre las filas de empresas, sin acceso a la base.
 
@@ -15,6 +16,8 @@ export type OverviewCompany = {
   variants: number;
   sales30d: number;
   ownerPending: boolean;
+  /** Estado de cobro (billing.ts); sin él no se evalúan atrasos. */
+  billing?: BillingStatus;
 };
 
 export const INACTIVE_AFTER_DAYS = 14;
@@ -33,8 +36,16 @@ export function summarizeCompanies<T extends OverviewCompany>(rows: T[], now = n
   const monthlyIncome = paying.reduce((sum, c) => sum.plus(planOf(c).monthlyPrice ?? 0), dec(0));
 
   const attention: AttentionItem[] = [];
+  let overdue = 0;
+  let owed = dec(0);
   for (const c of clients) {
     const base = { organizationId: c.organizationId, name: c.name };
+    if (c.billing?.kind === "overdue") {
+      overdue++;
+      owed = owed.plus(c.billing.amount);
+      const n = c.billing.months.length;
+      attention.push({ ...base, reason: n === 1 ? `Debe ${periodLabel(c.billing.months[0]!)}` : `Debe ${n} meses (desde ${periodLabel(c.billing.months[0]!)})`, tone: "danger" });
+    }
     if (c.members === 0) {
       attention.push(c.ownerPending ? { ...base, reason: "El dueño aún no acepta la invitación", tone: "warning" } : { ...base, reason: "El enlace del dueño venció", tone: "danger" });
       continue;
@@ -53,8 +64,10 @@ export function summarizeCompanies<T extends OverviewCompany>(rows: T[], now = n
     demos: rows.length - clients.length,
     paying: paying.length,
     free: clients.length - paying.length,
-    /** Suma de los planes asignados, no cobros reales: no hay pagos integrados. */
+    /** Suma de los precios de los planes asignados: lo que se espera cobrar cada mes. */
     monthlyIncome: monthlyIncome.toFixed(0),
+    overdue,
+    owed: owed.toFixed(0),
     withoutPrice,
     new30d: clients.filter((c) => daysSince(c.createdAt) <= 30).length,
     active30d: clients.filter((c) => c.lastLoginAt && daysSince(c.lastLoginAt) <= 30).length,

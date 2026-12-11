@@ -85,6 +85,13 @@
       "when": 1793744854928,
       "tag": "0011_membership_support",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796439557867,
+      "tag": "0012_platform_payments",
+      "breakpoints": true
     }
   ]
 }

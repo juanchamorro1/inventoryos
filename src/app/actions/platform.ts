@@ -8,7 +8,7 @@ import { getSession, requestMeta } from "@/server/auth/session";
 import { clearActiveOrganization, setActiveOrganization } from "@/server/modules/auth/service";
 import { resetLink } from "@/server/modules/auth/recovery";
 import { env } from "@/server/env";
-import { archiveCompany, blockUser, changeCompanyOwner, createCompany, joinCompanySupport, leaveCompanySupport, issuePasswordResetLink, reissueOwnerInvitation, requirePlatformAdmin, restoreCompany, revokeUserSessions, setCompanyPlan, unblockUser } from "@/server/modules/platform/service";
+import { archiveCompany, blockUser, changeCompanyOwner, createCompany, joinCompanySupport, leaveCompanySupport, issuePasswordResetLink, recordPayment, reissueOwnerInvitation, requirePlatformAdmin, restoreCompany, revokeUserSessions, setCompanyPlan, unblockUser, voidPayment } from "@/server/modules/platform/service";
 import { formToObject } from "@/server/actions/run";
 
 // Acciones de plataforma. La autorización se verifica en el servicio (requirePlatformAdmin + revalidación en la transacción).
@@ -133,5 +133,25 @@ export async function reissueOwnerAction(_: ActionState, form: FormData): Promis
     return { ok: true, data: { link: `${env().APP_URL}/invite/${token}`, email }, at: Date.now() };
   } catch (err) {
     return toErrorState(err) as ActionState<{ link: string; email: string }>;
+  }
+}
+
+export async function recordPaymentAction(_: ActionState, form: FormData): Promise<ActionState> {
+  try {
+    const { duplicate } = await recordPayment(await platformContext(), form.get("organizationId"), formToObject(form));
+    revalidatePath("/platform", "layout");
+    return { ok: true, message: duplicate ? "Ese pago ya estaba registrado." : "Pago registrado.", at: Date.now() };
+  } catch (err) {
+    return toErrorState(err);
+  }
+}
+
+export async function voidPaymentAction(_: ActionState, form: FormData): Promise<ActionState> {
+  try {
+    await voidPayment(await platformContext(), form.get("paymentId"), form.get("reason"));
+    revalidatePath("/platform", "layout");
+    return { ok: true, message: "Pago anulado.", at: Date.now() };
+  } catch (err) {
+    return toErrorState(err);
   }
 }
